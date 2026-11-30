@@ -31,6 +31,14 @@ public sealed record SpProLogUpdate(
 /// </summary>
 public sealed class SpProLogWatcher(SpProClient client)
 {
+    /// <summary>
+    /// The connection the next poll reads through. The watcher's state (the pointers seen, the
+    /// sector tables, the format versions) describes the inverter, not a connection, so it outlives
+    /// a reconnect; the owner must hand over the new client each time, or every poll after the
+    /// first reconnect reads through a transport that has already been disposed.
+    /// </summary>
+    public SpProClient Client { get; set; } = client;
+
     private readonly Dictionary<SpProLogType, uint> _seen = [];
     private readonly Dictionary<SpProLogType, uint[]> _sectors = [];
     private SpProLogFormatVersions? _versions;
@@ -52,8 +60,8 @@ public sealed class SpProLogWatcher(SpProClient client)
     /// </summary>
     public async Task<IReadOnlyList<SpProLogUpdate>> PollAsync(CancellationToken cancellationToken = default)
     {
-        var scale = await client.ReadScaleFactorsAsync(cancellationToken).ConfigureAwait(false);
-        _versions ??= await client.Logs.ReadFormatVersionsAsync(cancellationToken).ConfigureAwait(false);
+        var scale = await Client.ReadScaleFactorsAsync(cancellationToken).ConfigureAwait(false);
+        _versions ??= await Client.Logs.ReadFormatVersionsAsync(cancellationToken).ConfigureAwait(false);
 
         var updates = new List<SpProLogUpdate>();
         foreach (var type in Enum.GetValues<SpProLogType>())
@@ -61,7 +69,7 @@ public sealed class SpProLogWatcher(SpProClient client)
             SpProLogInfo info;
             try
             {
-                info = await client.Logs.ReadInfoAsync(type, cancellationToken).ConfigureAwait(false);
+                info = await Client.Logs.ReadInfoAsync(type, cancellationToken).ConfigureAwait(false);
             }
             catch (SpProException ex)
             {
@@ -87,9 +95,9 @@ public sealed class SpProLogWatcher(SpProClient client)
             if (wanted > 0)
             {
                 if (!_sectors.TryGetValue(type, out var sectors))
-                    _sectors[type] = sectors = await client.Logs.ReadSectorTableAsync(info, cancellationToken).ConfigureAwait(false);
+                    _sectors[type] = sectors = await Client.Logs.ReadSectorTableAsync(info, cancellationToken).ConfigureAwait(false);
 
-                var raw = await client.Logs.ReadAllAsync(info, sectors, wanted, cancellationToken).ConfigureAwait(false);
+                var raw = await Client.Logs.ReadAllAsync(info, sectors, wanted, cancellationToken).ConfigureAwait(false);
                 foreach (var r in raw)
                 {
                     // Event logs pad with blank records; the sampled logs do not.

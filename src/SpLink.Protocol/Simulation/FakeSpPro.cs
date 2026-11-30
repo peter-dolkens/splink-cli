@@ -45,6 +45,12 @@ public sealed class FakeSpPro : ISpProTransport
     public bool DisconnectRequested { get; private set; }
     public List<byte[]> RequestLog { get; } = new();
 
+    /// <summary>True once disposed; any further I/O then throws, as a disposed NetworkStream does.</summary>
+    public bool Disposed { get; private set; }
+
+    /// <summary>Simulates a dropped link: every write fails until the transport is replaced.</summary>
+    public bool Dropped { get; set; }
+
     /// <summary>When true the simulated clock advances with real time; when false it stays where it was set.</summary>
     public bool TicksInRealTime { get; }
 
@@ -60,6 +66,8 @@ public sealed class FakeSpPro : ISpProTransport
 
     public ValueTask WriteAsync(ReadOnlyMemory<byte> data, CancellationToken cancellationToken = default)
     {
+        ObjectDisposedException.ThrowIf(Disposed, this);
+        if (Dropped) throw new IOException("simulated link drop");
         var request = data.ToArray();
         RequestLog.Add(request);
         // A real unit stays silent on a corrupt frame; the host's retry logic deals with it.
@@ -72,6 +80,7 @@ public sealed class FakeSpPro : ISpProTransport
 
     public async ValueTask<int> ReadAsync(Memory<byte> buffer, CancellationToken cancellationToken = default)
     {
+        ObjectDisposedException.ThrowIf(Disposed, this);
         if (_pendingOffset >= _pending.Length)
         {
             _pending = await _toHost.Reader.ReadAsync(cancellationToken).ConfigureAwait(false);
@@ -93,6 +102,7 @@ public sealed class FakeSpPro : ISpProTransport
 
     public ValueTask DisposeAsync()
     {
+        Disposed = true;
         _toHost.Writer.TryComplete();
         return ValueTask.CompletedTask;
     }

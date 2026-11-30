@@ -174,7 +174,13 @@ public sealed class SpProSession(Func<Task<ISpProTransport>> openTransport, stri
 
                 if (_logs is null || DateTimeOffset.Now - _logsCheckedAt >= LogCheckInterval)
                 {
+                    // The watcher outlives connections (it remembers which records it has already
+                    // captured), so point it at the current one. Holding on to the first client meant
+                    // that after any reconnect every log check hit a disposed stream, failed the whole
+                    // read, dropped the link, and did the same again on the next request: a loop that
+                    // starved every consumer of the full snapshot until the process restarted.
                     _logWatcher ??= new SpProLogWatcher(client) { Log = Log };
+                    _logWatcher.Client = client;
                     var updates = await _logWatcher.PollAsync(cancellationToken).ConfigureAwait(false);
                     // Carry forward the last records seen for each log, so a consumer polling
                     // faster than the check interval still sees them rather than an empty list.
