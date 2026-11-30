@@ -1,5 +1,10 @@
 # Changelog
 
+## 0.1.1
+- Fix: after the SP PRO link reconnected, the log watcher kept reading through the old,
+  disposed connection, so every full read failed ("Cannot access a disposed object") and
+  dropped the link again in a loop until the add-on restarted. Only `/fast` kept working.
+
 ## 0.1.0
 - First release: `splink serve` as a Home Assistant add-on. Connects over a serial-to-TCP
   adaptor or USB serial, serves the JSON API and `/metrics` on the add-on network at port

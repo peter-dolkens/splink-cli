@@ -1,6 +1,6 @@
 # Home Assistant add-on manifest. Installs into a supervised HAOS instance.
 name: splink
-version: "0.1.0"
+version: "0.1.1"
 slug: splink
 description: >-
   Read-only bridge for a Selectronic SP PRO: serves its live data, today's
