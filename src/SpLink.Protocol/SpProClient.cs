@@ -90,8 +90,16 @@ public sealed class SpProClient(ISpProTransport transport, bool allowWrites = fa
         return Connection;
     }
 
+    /// <summary>
+    /// Awaited before every register read. A session uses it to hand the link to a more urgent
+    /// reader between round trips of a long sequence (a block sweep, log paging): reads are
+    /// stateless, so any gap between two of them is a safe place to let another one in.
+    /// </summary>
+    public Func<Task>? BeforeRead { get; set; }
+
     public async Task<ushort[]> ReadWordsAsync(uint address, int wordCount, CancellationToken cancellationToken = default)
     {
+        if (BeforeRead is { } beforeRead) await beforeRead().ConfigureAwait(false);
         var response = await Channel.ExchangeAsync(SpProFrame.BuildRead(address, wordCount), cancellationToken).ConfigureAwait(false);
         return SpProFrame.DataWords(response);
     }
@@ -173,9 +181,9 @@ public sealed class SpProClient(ISpProTransport transport, bool allowWrites = fa
     }
 
     /// <summary>
-    /// Reads only the words a shedding decision needs: 14 registers in two round trips rather
-    /// than the whole 85-word block, so the same reading can be taken every second at a fraction
-    /// of the register load.
+    /// Reads only the words a shedding decision needs: one 46-word round trip rather than the
+    /// whole 85-word block, so the same reading can be taken every second at a fraction of the
+    /// register load.
     /// </summary>
     public async Task<SpProFastReading> ReadFastAsync(CancellationToken cancellationToken = default)
     {

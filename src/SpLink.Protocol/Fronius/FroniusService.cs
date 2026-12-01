@@ -1,3 +1,5 @@
+using System.Net;
+
 namespace SpLink.Fronius;
 
 /// <summary>The outcome of querying one Fronius inverter.</summary>
@@ -29,12 +31,17 @@ public sealed class FroniusService : IAsyncDisposable
     private IReadOnlyList<FroniusResult>? _cached;
     private DateTimeOffset _cachedAt = DateTimeOffset.MinValue;
     private Task<IReadOnlyList<FroniusResult>>? _inFlight;
+    private bool _asleep;
 
     public FroniusService(IReadOnlyList<FroniusInverterConfig> inverters, TimeSpan? requestTimeout = null)
     {
         Inverters = inverters;
+        // The GEN24 compresses the Solar API's JSON when asked: about 1.9 KB per realtime read
+        // becomes about 0.45 KB, which adds up at one read per inverter every couple of seconds
+        // over a metered tunnel. Connections are kept alive (the handler's default) and pooled.
+        var handler = new HttpClientHandler { AutomaticDecompression = DecompressionMethods.All };
         // Fail fast: an unreachable inverter must not hold up the caller's request.
-        _http = new HttpClient { Timeout = requestTimeout ?? TimeSpan.FromSeconds(4) };
+        _http = new HttpClient(handler) { Timeout = requestTimeout ?? TimeSpan.FromSeconds(4) };
         _client = new FroniusClient(_http);
     }
 
@@ -42,6 +49,25 @@ public sealed class FroniusService : IAsyncDisposable
 
     /// <summary>How long a reading may be reused to coalesce concurrent callers. Zero disables caching.</summary>
     public TimeSpan CacheFor { get; set; } = TimeSpan.FromSeconds(2);
+
+    /// <summary>
+    /// How long a reading is reused while every inverter is asleep (no AC output and next to no
+    /// voltage on any string: night). Nothing changes then, so polling every couple of seconds
+    /// only spends tunnel traffic. The first round that shows the strings coming up or any power
+    /// switches straight back to <see cref="CacheFor"/>. Zero disables the back-off.
+    /// </summary>
+    public TimeSpan IdleInterval { get; set; } = TimeSpan.FromSeconds(30);
+
+    /// <summary>String voltage at or below which an inverter producing nothing counts as asleep.</summary>
+    public double IdleDcVolts { get; set; } = 5.0;
+
+    /// <summary>True while the last round found every inverter asleep and polling is backed off.</summary>
+    public bool Asleep
+    {
+        get { lock (_gate) return _asleep; }
+    }
+
+    public Action<string>? Log { get; set; }
 
     /// <summary>
     /// Returns the current readings, fetching only if the cache has expired.
@@ -81,7 +107,8 @@ public sealed class FroniusService : IAsyncDisposable
     {
         lock (_gate)
         {
-            if (_cached is not null && DateTimeOffset.Now - _cachedAt < CacheFor)
+            var reuseFor = _asleep && IdleInterval > CacheFor ? IdleInterval : CacheFor;
+            if (_cached is not null && DateTimeOffset.Now - _cachedAt < reuseFor)
                 return Task.FromResult(_cached);
             return _inFlight ??= FetchAsync();
         }
@@ -95,11 +122,20 @@ public sealed class FroniusService : IAsyncDisposable
             // cancel the shared fetch for everyone else. HttpClient.Timeout still bounds it.
             var results = await Task.WhenAll(
                 Inverters.Select(i => ReadOneAsync(i, CancellationToken.None))).ConfigureAwait(false);
+            bool? changed = null;
             lock (_gate)
             {
+                var asleep = IdleInterval > TimeSpan.Zero && IsAsleep(results, _cached, IdleDcVolts);
+                if (asleep != _asleep) changed = asleep;
+                _asleep = asleep;
                 _cached = results;
                 _cachedAt = DateTimeOffset.Now;
             }
+            if (changed is true)
+                Log?.Invoke($"fronius: every inverter is asleep (no AC power, strings at or below {IdleDcVolts:0.#} V); "
+                            + $"polling every {IdleInterval.TotalSeconds:0.#}s until they wake");
+            else if (changed is false)
+                Log?.Invoke($"fronius: inverters waking ({Describe(results)}); polling on demand again");
             return results;
         }
         finally
@@ -107,6 +143,34 @@ public sealed class FroniusService : IAsyncDisposable
             lock (_gate) _inFlight = null;
         }
     }
+
+    /// <summary>
+    /// The back-off rule. Every inverter must have answered (an unreachable one is a fault to keep
+    /// looking at, not a sign of night), with no AC power and every string at or below
+    /// <paramref name="idleDcVolts"/>, and no string may have risen by a volt or more since the
+    /// previous round: at first light the strings climb before any power flows, and that climb
+    /// alone ends the back-off.
+    /// </summary>
+    internal static bool IsAsleep(IReadOnlyList<FroniusResult> round, IReadOnlyList<FroniusResult>? previous, double idleDcVolts)
+    {
+        if (round.Count == 0) return false;
+        foreach (var r in round)
+        {
+            if (r.Reading is not { } reading || r.Error is not null) return false;
+            if (reading.AcPowerWatts is > 0) return false;
+            var volts = MaxStringVolts(reading);
+            if (volts > idleDcVolts) return false;
+            var before = previous?.FirstOrDefault(p => p.Name == r.Name)?.Reading;
+            if (before is not null && volts - MaxStringVolts(before) >= 1.0) return false;
+        }
+        return true;
+    }
+
+    private static double MaxStringVolts(FroniusReading reading) =>
+        reading.Strings.Count == 0 ? 0 : reading.Strings.Max(s => s.Volts ?? 0);
+
+    private static string Describe(IReadOnlyList<FroniusResult> round) => string.Join(", ", round.Select(r =>
+        r.Reading is { } x ? $"{r.Name} {x.AcPowerWatts ?? 0:0} W {MaxStringVolts(x):0.#} V" : $"{r.Name} {r.Error ?? "no reading"}"));
 
     /// <summary>Never throws: a failure is returned as the result's <see cref="FroniusResult.Error"/>.</summary>
     private async Task<FroniusResult> ReadOneAsync(FroniusInverterConfig inverter, CancellationToken cancellationToken)

@@ -39,7 +39,7 @@ internal sealed class JsonServer(SpProSession sppro, int port, FroniusService? f
         Console.WriteLine($"JSON API listening on port {port} (read-only) — http://localhost:{port}/");
         Console.WriteLine("  /            SP PRO live data" + (fronius is not null ? " + Fronius inverters" : ""));
         Console.WriteLine("  /sppro       SP PRO only");
-        Console.WriteLine("  /fast        shedding-relevant readings only, from a 14-register read");
+        Console.WriteLine("  /fast        shedding-relevant readings only, from one 46-word read");
         Console.WriteLine("               add ?blocks=true and/or ?logs=true for the full sweep");
         if (fronius is not null) Console.WriteLine("  /fronius     Fronius inverters only");
         Console.WriteLine("  /health      liveness");
@@ -168,7 +168,7 @@ internal sealed class JsonServer(SpProSession sppro, int port, FroniusService? f
                 }
                 case "/fast":
                 {
-                    // Just the shedding-relevant readings, from a 14-register read rather than
+                    // Just the shedding-relevant readings, from a single 46-word read rather than
                     // the full block, so this can be polled every second without the cost of a
                     // whole snapshot.
                     // The Fronius units' AC power rides along so every power figure a dispatch

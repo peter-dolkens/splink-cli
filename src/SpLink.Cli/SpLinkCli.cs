@@ -30,6 +30,7 @@ internal static class SpLinkCli
                                      [--live-interval <s>] [--today-interval <s>]
                                      [--clock-interval <s>] [--sweep-interval <s>]
                                      [--log-interval <s>] [--fast-cache <s>]
+                                     [--fronius-cache <s>] [--fronius-idle-interval <s>]
                                                   Serve a read-only JSON API + /metrics. Everything is read
                                                   ON DEMAND: no inverter traffic until a request arrives.
                                                   Also proxies any configured Fronius inverters' Solar API.
@@ -347,7 +348,7 @@ internal static class SpLinkCli
             // serve
             "http-port", "config", "fronius", "allow-raw", "idle-timeout", "cache",
             "live-interval", "today-interval", "clock-interval", "sweep-interval",
-            "log-interval", "fast-cache",
+            "log-interval", "fast-cache", "fronius-cache", "fronius-idle-interval",
             // general
             "verbose", "help", "h",
         ];
@@ -375,7 +376,12 @@ internal static class SpLinkCli
         IReadOnlyList<FroniusInverterConfig> inverters = [];
         if (options.Get("fronius") is string inline) inverters = BridgeConfig.ParseInline(inline);
         else if (options.Get("config") is string cfg) inverters = BridgeConfig.Load(cfg).ToInverters();
-        var fronius = inverters.Count > 0 ? new FroniusService(inverters) : null;
+        var fronius = inverters.Count > 0
+            ? new FroniusService(inverters) { Log = line => Console.WriteLine($"[{DateTime.Now:HH:mm:ss}] {line}") }
+            : null;
+        // Validated even without inverters, so a bad value is reported rather than silently ignored.
+        Seconds("fronius-cache", v => { if (fronius is not null) fronius.CacheFor = v; });
+        Seconds("fronius-idle-interval", v => { if (fronius is not null) fronius.IdleInterval = v; });
 
         await using (session)
         await using (fronius)
@@ -383,7 +389,11 @@ internal static class SpLinkCli
             var port = options.Get("http-port") is string p ? int.Parse(p, CultureInfo.InvariantCulture) : 8080;
             var server = new JsonServer(session, port, fronius, allowRaw: options.Has("allow-raw"));
             if (fronius is not null)
-                Console.WriteLine($"Fronius (on demand): {string.Join(", ", inverters.Select(i => $"{i.Name}@{i.Host}"))}");
+                Console.WriteLine($"Fronius (on demand): {string.Join(", ", inverters.Select(i => $"{i.Name}@{i.Host}"))}; "
+                                  + $"cache {fronius.CacheFor.TotalSeconds:0.#}s, "
+                                  + (fronius.IdleInterval > TimeSpan.Zero
+                                      ? $"{fronius.IdleInterval.TotalSeconds:0.#}s while asleep"
+                                      : "no night back-off"));
             Console.WriteLine($"On-demand: no inverter traffic until a request arrives. "
                               + $"SP PRO link released after {session.IdleTimeout.TotalSeconds:0}s idle.");
             Console.WriteLine("Read-only — no writes are possible from this process. Press Ctrl-C to stop.");

@@ -171,6 +171,121 @@ public class FroniusTests
         }
     }
 
+    /// <summary>The same inverter at night: asleep, a fraction of a volt on each string.</summary>
+    private static string Night(double udc = 0.47, double pac = 0.0) => $$$"""
+    {"Body":{"Data":{
+      "DeviceStatus":{"ErrorCode":0,"InverterState":"Sleeping","StatusCode":13},
+      "IDC":{"Unit":"A","Value":0.0},"IDC_2":{"Unit":"A","Value":0.0},
+      "PAC":{"Unit":"W","Value":{{{pac}}}},
+      "TOTAL_ENERGY":{"Unit":"Wh","Value":138137.8},
+      "UAC":{"Unit":"V","Value":240.6},
+      "UDC":{"Unit":"V","Value":{{{udc}}}},"UDC_2":{"Unit":"V","Value":0.28}
+    }},"Head":{"Status":{"Code":0,"Reason":"","UserMessage":""},"Timestamp":"2026-12-01T12:25:30+00:00"}}
+    """;
+
+    [Fact]
+    public async Task Asks_for_compression_and_decodes_a_gzipped_reply()
+    {
+        await using var server = new FakeFronius(RealResponse) { Gzip = true };
+        var service = new FroniusService([new FroniusInverterConfig("a", server.Host)]);
+        await using (service)
+        {
+            var result = Assert.Single(await service.ReadAllAsync());
+            Assert.True(result.Healthy, result.Error);
+            Assert.Equal(200.616, result.Reading!.AcPowerWatts!.Value, 3);
+            Assert.Contains("gzip", server.LastAcceptEncoding);
+            Assert.True(server.GzippedReplies > 0);
+        }
+    }
+
+    private static FroniusResult Result(string name, FroniusReading? reading, string? error = null) =>
+        new(name, "h", DateTimeOffset.Now, reading, error);
+
+    private static FroniusReading Reading(double? pac, params double?[] volts) => new()
+    {
+        AcPowerWatts = pac,
+        Strings = [.. volts.Select((v, i) => new FroniusString(i + 1, v, 0))],
+    };
+
+    [Fact]
+    public void Asleep_only_when_every_inverter_is_dark()
+    {
+        var night = Reading(0, 0.47, 0.28);
+        Assert.True(FroniusService.IsAsleep([Result("l", night), Result("r", night)], null, 5));
+        Assert.True(FroniusService.IsAsleep([Result("l", Reading(null))], null, 5));        // no strings reported
+        // One unit producing, or one with its strings up, keeps the fast cadence.
+        Assert.False(FroniusService.IsAsleep([Result("l", night), Result("r", Reading(12, 0.4))], null, 5));
+        Assert.False(FroniusService.IsAsleep([Result("l", night), Result("r", Reading(0, 180))], null, 5));
+        // An unanswering inverter is a fault to keep watching, not a sign of night.
+        Assert.False(FroniusService.IsAsleep([Result("l", night), Result("r", null, "timeout")], null, 5));
+        Assert.False(FroniusService.IsAsleep([], null, 5));
+    }
+
+    [Fact]
+    public void Rising_string_voltage_ends_the_back_off_before_any_power()
+    {
+        var before = new[] { Result("l", Reading(0, 0.47)) };
+        Assert.True(FroniusService.IsAsleep([Result("l", Reading(0, 0.49))], before, 5));   // noise
+        Assert.False(FroniusService.IsAsleep([Result("l", Reading(0, 2.1))], before, 5));   // first light
+    }
+
+    [Fact]
+    public async Task Backs_off_while_asleep_and_resumes_when_the_strings_come_up()
+    {
+        await using var server = new FakeFronius(Night());
+        var lines = new List<string>();
+        var service = new FroniusService([new FroniusInverterConfig("a", server.Host)])
+        {
+            CacheFor = TimeSpan.Zero,
+            IdleInterval = TimeSpan.FromMilliseconds(400),
+            Log = lines.Add,
+        };
+        await using (service)
+        {
+            var first = Assert.Single(await service.ReadAllAsync());
+            Assert.True(service.Asleep);
+            var requests = server.Requests;
+
+            // Asleep: the round is reused, with its own timestamp, instead of re-polling.
+            var again = Assert.Single(await service.ReadAllAsync());
+            Assert.Equal(first.TakenAt, again.TakenAt);
+            Assert.Equal(first.TakenAt, Assert.Single((await service.ReadWithinAsync(TimeSpan.FromSeconds(1)))!).TakenAt);
+            Assert.Equal(requests, server.Requests);
+
+            // After the idle interval it polls again; dawn shows on the strings first.
+            await Task.Delay(500);
+            server.Body = Night(udc: 160);
+            var dawn = Assert.Single(await service.ReadAllAsync());
+            Assert.True(dawn.TakenAt > first.TakenAt);
+            Assert.False(service.Asleep);
+
+            // Awake: every call reads afresh again (CacheFor is zero here).
+            requests = server.Requests;
+            await service.ReadAllAsync();
+            Assert.True(server.Requests > requests);
+            Assert.Equal(2, lines.Count);   // one line going to sleep, one waking
+        }
+    }
+
+    [Fact]
+    public async Task A_zero_idle_interval_disables_the_back_off()
+    {
+        await using var server = new FakeFronius(Night());
+        var service = new FroniusService([new FroniusInverterConfig("a", server.Host)])
+        {
+            CacheFor = TimeSpan.Zero,
+            IdleInterval = TimeSpan.Zero,
+        };
+        await using (service)
+        {
+            await service.ReadAllAsync();
+            Assert.False(service.Asleep);
+            var requests = server.Requests;
+            await service.ReadAllAsync();
+            Assert.True(server.Requests > requests);
+        }
+    }
+
     [Theory]
     [InlineData("a=1.2.3.4", 1)]
     [InlineData("a=1.2.3.4,b=5.6.7.8", 2)]
@@ -190,12 +305,23 @@ public class FroniusTests
         private readonly HttpListener _listener = new();
         private readonly CancellationTokenSource _cts = new();
         private int _requests;
+        private int _gzipped;
 
         /// <summary>Artificial latency, so concurrency behaviour is observable.</summary>
         public int DelayMs { get; set; }
 
+        /// <summary>The response served; can be changed between requests.</summary>
+        public string Body { get; set; }
+
+        /// <summary>Compress the reply when the client says it accepts gzip, as the GEN24 does.</summary>
+        public bool Gzip { get; set; }
+
+        public string LastAcceptEncoding { get; private set; } = "";
+        public int GzippedReplies => Volatile.Read(ref _gzipped);
+
         public FakeFronius(string body)
         {
+            Body = body;
             var port = Random.Shared.Next(20000, 40000);
             Host = $"127.0.0.1:{port}";
             _listener.Prefixes.Add($"http://127.0.0.1:{port}/");
@@ -208,7 +334,17 @@ public class FroniusTests
                     try { ctx = await _listener.GetContextAsync(); } catch (Exception) { return; }
                     Interlocked.Increment(ref _requests);
                     if (DelayMs > 0) await Task.Delay(DelayMs);
-                    var bytes = Encoding.UTF8.GetBytes(body);
+                    var bytes = Encoding.UTF8.GetBytes(Body);
+                    LastAcceptEncoding = ctx.Request.Headers["Accept-Encoding"] ?? "";
+                    if (Gzip && LastAcceptEncoding.Contains("gzip"))
+                    {
+                        using var ms = new MemoryStream();
+                        using (var gz = new System.IO.Compression.GZipStream(ms, System.IO.Compression.CompressionLevel.Fastest))
+                            gz.Write(bytes);
+                        bytes = ms.ToArray();
+                        ctx.Response.AddHeader("Content-Encoding", "gzip");
+                        Interlocked.Increment(ref _gzipped);
+                    }
                     ctx.Response.ContentType = "application/json";
                     ctx.Response.ContentLength64 = bytes.Length;
                     try { ctx.Response.OutputStream.Write(bytes); ctx.Response.Close(); } catch (Exception) { }

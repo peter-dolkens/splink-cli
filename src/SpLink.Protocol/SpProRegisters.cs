@@ -31,16 +31,17 @@ public static class SpProRegisters
     public const int NowBlockWordCount = 85;
 
     /// <summary>
-    /// The slices of the "Now" block that carry everything a load-shedding decision needs, so a
+    /// The part of the "Now" block that carries everything a load-shedding decision needs, so a
     /// fast path does not have to pull all 85 words.
     /// <para>
-    /// Words 34-45 are a single run holding AC load power, charger and inverter status, AC source
-    /// status, state of charge, DC current and battery current. Inverter AC power sits apart at
-    /// 0-1. Together that is 14 registers in two round trips against 85 in one — worth having
-    /// when the same reading is wanted every second rather than every twenty.
+    /// One window, words 0-45: inverter AC power (0-1), battery volts (4), and the run at 34-45
+    /// holding AC load power, charger and inverter status, AC source status, state of charge, DC
+    /// current and battery current. Reading the 29 unused words in between costs a few dozen
+    /// bytes; a second round trip over the tunnel costs far more, so one 46-word read beats two
+    /// narrower ones. The 85-word full read covers the same range, so the unit is known to serve it.
     /// </para>
     /// </summary>
-    public static readonly (int Offset, int Count)[] FastWindows = [(0, 5), (34, 12)];
+    public static readonly (int Offset, int Count)[] FastWindows = [(0, 46)];
 
     /// <summary>4 words: model, 32-bit serial number, hardware revision.</summary>
     public const uint UnitInfo = 41053;

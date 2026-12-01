@@ -51,6 +51,9 @@ public sealed class FakeSpPro : ISpProTransport
     /// <summary>Simulates a dropped link: every write fails until the transport is replaced.</summary>
     public bool Dropped { get; set; }
 
+    /// <summary>Latency added to every response, as a slow link would, so lock ordering is observable in tests.</summary>
+    public TimeSpan ResponseDelay { get; set; }
+
     /// <summary>When true the simulated clock advances with real time; when false it stays where it was set.</summary>
     public bool TicksInRealTime { get; }
 
@@ -69,13 +72,24 @@ public sealed class FakeSpPro : ISpProTransport
         ObjectDisposedException.ThrowIf(Disposed, this);
         if (Dropped) throw new IOException("simulated link drop");
         var request = data.ToArray();
-        RequestLog.Add(request);
+        lock (RequestLog) RequestLog.Add(request);
         // A real unit stays silent on a corrupt frame; the host's retry logic deals with it.
         if (!SpProFrame.TryValidateRequest(request, out _)) return ValueTask.CompletedTask;
 
         var response = Handle(request);
-        _toHost.Writer.TryWrite(NoisePrefix.Length == 0 ? response : [.. NoisePrefix, .. response]);
-        return ValueTask.CompletedTask;
+        byte[] framed = NoisePrefix.Length == 0 ? response : [.. NoisePrefix, .. response];
+        if (ResponseDelay <= TimeSpan.Zero)
+        {
+            _toHost.Writer.TryWrite(framed);
+            return ValueTask.CompletedTask;
+        }
+        return Delayed();
+
+        async ValueTask Delayed()
+        {
+            await Task.Delay(ResponseDelay, cancellationToken).ConfigureAwait(false);
+            _toHost.Writer.TryWrite(framed);
+        }
     }
 
     public async ValueTask<int> ReadAsync(Memory<byte> buffer, CancellationToken cancellationToken = default)

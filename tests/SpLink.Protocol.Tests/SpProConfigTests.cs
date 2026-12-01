@@ -336,15 +336,34 @@ public class FastReadTests
     }
 
     [Fact]
-    public void Reads_far_fewer_registers_than_the_whole_block()
+    public void Is_one_round_trip_inside_the_now_block()
     {
-        var registers = SpProRegisters.FastWindows.Sum(w => w.Count);
-        Assert.Equal(17, registers);
-        // Round trips dominate the cost over a slow link, and it is two either way; the
-        // register count only has to stay well under the 85-word block.
-        Assert.Equal(2, SpProRegisters.FastWindows.Length);
-        Assert.True(registers * 4 < SpProRegisters.NowBlockWordCount,
-                    "the fast path should read at least four times fewer registers, or it is not worth having");
+        // Round trips dominate the cost over a tunnel, so the fast path is a single read, and it
+        // must stay within the 85 words the full read already takes from the unit.
+        var (offset, count) = Assert.Single(SpProRegisters.FastWindows);
+        Assert.Equal(0, offset);
+        Assert.Equal(46, count);
+        Assert.True(offset + count <= SpProRegisters.NowBlockWordCount);
+    }
+
+    [Fact]
+    public void Decodes_one_contiguous_window_exactly_as_the_full_block()
+    {
+        // What the client actually hands the decoder: every word of the window, in order.
+        var block = new ushort[SpProRegisters.NowBlockWordCount];
+        foreach (var (i, v) in Words()) block[i] = v;
+        var (offset, count) = SpProRegisters.FastWindows[0];
+        var window = Enumerable.Range(offset, count).ToDictionary(i => i, i => block[i]);
+
+        var fast = SpProFastData.Decode(window, Scale);
+        var full = SpProLiveData.Decode(block, Scale);
+        Assert.Equal(full.BatterySoCPercent, fast.BatterySoCPercent);
+        Assert.Equal(full.BatteryVolts, fast.BatteryVolts, 6);
+        Assert.Equal(full.BatteryAmps, fast.BatteryAmps, 6);
+        Assert.Equal(full.ChargerState, fast.ChargerState);
+        Assert.Equal(0.138, fast.InverterAcKilowatts, 3);
+        Assert.Equal("On", fast.InverterMode);
+        Assert.Equal(-0.73, fast.DcAmps, 2);
     }
 
     [Fact]

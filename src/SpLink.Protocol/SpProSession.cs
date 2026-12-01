@@ -25,7 +25,14 @@ public sealed record SpProSnapshot(
 /// </summary>
 public sealed class SpProSession(Func<Task<ISpProTransport>> openTransport, string password = SpProLogin.DefaultPassword) : IAsyncDisposable
 {
+    /// <summary>Owns the link: whoever holds it may put a frame on the wire. One holder at a time.</summary>
     private readonly SemaphoreSlim _gate = new(1, 1);
+    /// <summary>Serialises full reads among themselves, so they can lend the link out without racing each other.</summary>
+    private readonly SemaphoreSlim _fullGate = new(1, 1);
+    /// <summary>Fast reads waiting for the link; a full read hands it over between round trips while this is non-zero.</summary>
+    private int _fastWaiting;
+    /// <summary>True while a full read holds the link and may lend it out. Only touched by the holder of <see cref="_gate"/>.</summary>
+    private bool _fullMayYield;
     private SpProClient? _client;
     private SpProSnapshot? _cached;
     private DateTimeOffset _lastUsed = DateTimeOffset.MinValue;
@@ -100,12 +107,20 @@ public sealed class SpProSession(Func<Task<ISpProTransport>> openTransport, stri
     public TimeSpan FastCacheFor { get; set; } = TimeSpan.FromMilliseconds(500);
 
     /// <summary>
-    /// Reads only the shedding-relevant words. Shares the session gate with everything else, so
-    /// a fast poll and a block sweep cannot interleave on the wire.
+    /// Reads only the shedding-relevant words. Shares the link with everything else, so a fast
+    /// poll and a block sweep cannot interleave on the wire, but it never waits for a whole slow
+    /// read: a full read hands the link over between its round trips (see <see cref="ReadAsync"/>),
+    /// so the wait is at most one round trip already in flight.
     /// </summary>
     public async Task<SpProFastReading?> ReadFastAsync(CancellationToken cancellationToken = default)
     {
-        await _gate.WaitAsync(cancellationToken).ConfigureAwait(false);
+        _lastUsed = DateTimeOffset.Now;
+        // A fresh enough reading needs no turn on the link at all.
+        if (_fast is { } early && DateTimeOffset.Now - early.TakenAt < FastCacheFor) return early;
+
+        Interlocked.Increment(ref _fastWaiting);
+        try { await _gate.WaitAsync(cancellationToken).ConfigureAwait(false); }
+        finally { Interlocked.Decrement(ref _fastWaiting); }
         try
         {
             _lastUsed = DateTimeOffset.Now;
@@ -125,95 +140,143 @@ public sealed class SpProSession(Func<Task<ISpProTransport>> openTransport, stri
         }
     }
 
+    /// <summary>
+    /// Called before every register read on the session's client. During a full read, if a fast
+    /// read is waiting, lends it the link and takes it back afterwards.
+    /// <para>
+    /// The link is one session (the SP PRO admits no second one), so the full read cannot simply
+    /// run alongside; but its reads are stateless and independent, so the gap between any two of
+    /// them is a safe point to let a fast read through. SemaphoreSlim hands a released slot to the
+    /// longest-waiting async waiter, so the fast read (already queued) goes first and the full read
+    /// queues behind it. Without this, a due block sweep (nine round trips) or an hourly log check
+    /// with paging held every /fast for its whole duration.
+    /// </para>
+    /// </summary>
+    private async Task LendLinkToFastReadsAsync()
+    {
+        if (!_fullMayYield || Volatile.Read(ref _fastWaiting) == 0) return;
+        var client = _client;
+        _fullMayYield = false;
+        _gate.Release();
+        // Deliberately not cancellable: the full read's finally releases the gate, so it must hold
+        // it again whatever happens. The wait is short: a fast read is a single round trip.
+        await _gate.WaitAsync(CancellationToken.None).ConfigureAwait(false);
+        _fullMayYield = true;
+        // A failed fast read drops the link; carrying on would read through a disposed client.
+        if (!ReferenceEquals(_client, client))
+            throw new IOException("the SP PRO link was reset while a fast read had it");
+    }
+
     /// <summary>Reads live data, connecting first if necessary. Never throws; failures land in the snapshot.</summary>
     public async Task<SpProSnapshot> ReadAsync(CancellationToken cancellationToken = default)
     {
-        await _gate.WaitAsync(cancellationToken).ConfigureAwait(false);
+        // Full reads queue behind each other here rather than on the link, so the link can be lent
+        // to fast reads mid-way without a second full read slipping in and repeating the work.
+        await _fullGate.WaitAsync(cancellationToken).ConfigureAwait(false);
         try
         {
             _lastUsed = DateTimeOffset.Now;
             if (_cached is { } c && DateTimeOffset.Now - c.TakenAt < CacheFor) return c;
 
-            // Cheap and cached; it never throws, so it is safe to have in hand for the error path too.
-            var host = _hostClock.Read();
-
+            await _gate.WaitAsync(cancellationToken).ConfigureAwait(false);
             try
             {
-                var client = await EnsureConnectedAsync(cancellationToken).ConfigureAwait(false);
-                if (_live is null || LiveInterval <= TimeSpan.Zero
-                    || DateTimeOffset.Now - _liveReadAt >= LiveInterval)
-                {
-                    _live = await client.ReadLiveAsync(cancellationToken).ConfigureAwait(false);
-                    _liveReadAt = DateTimeOffset.Now;
-                }
-                var live = _live;
-                var unit = await client.ReadUnitInfoAsync(cancellationToken).ConfigureAwait(false);
-
-                if (_clock is null || DateTimeOffset.Now - _clockReadAt >= ClockInterval)
-                {
-                    _clock = (await client.ReadClockAsync(cancellationToken).ConfigureAwait(false)).Time;
-                    _clockReadAt = DateTimeOffset.Now;
-                    // Drift is only meaningful at the instant it was measured, so capture it here
-                    // rather than letting a consumer compare a stale timestamp against "now".
-                    // DateTime.Now is this host's clock, which is why the measurement is only
-                    // reported while that clock is known to be disciplined.
-                    _clockDriftSeconds = Drift(host, SpProScaling.Round((_clock.Value - DateTime.Now).TotalSeconds, 1));
-                }
-
-                if (_today is null || DateTimeOffset.Now - _todayReadAt >= TodayInterval)
-                {
-                    _today = await client.ReadTodayAsync(cancellationToken).ConfigureAwait(false);
-                    _todayReadAt = DateTimeOffset.Now;
-                }
-
-                if (_blocks is null || DateTimeOffset.Now - _blocksReadAt >= BlockSweepInterval)
-                {
-                    _blocks = await client.ReadAllBlocksAsync(cancellationToken).ConfigureAwait(false);
-                    _blocksReadAt = DateTimeOffset.Now;
-                }
-
-                if (_logs is null || DateTimeOffset.Now - _logsCheckedAt >= LogCheckInterval)
-                {
-                    // The watcher outlives connections (it remembers which records it has already
-                    // captured), so point it at the current one. Holding on to the first client meant
-                    // that after any reconnect every log check hit a disposed stream, failed the whole
-                    // read, dropped the link, and did the same again on the next request: a loop that
-                    // starved every consumer of the full snapshot until the process restarted.
-                    _logWatcher ??= new SpProLogWatcher(client) { Log = Log };
-                    _logWatcher.Client = client;
-                    var updates = await _logWatcher.PollAsync(cancellationToken).ConfigureAwait(false);
-                    // Carry forward the last records seen for each log, so a consumer polling
-                    // faster than the check interval still sees them rather than an empty list.
-                    _logs = Merge(_logs, updates);
-                    _logsCheckedAt = DateTimeOffset.Now;
-                }
-
-                // Re-check at probe cadence rather than clock-read cadence, so losing NTP takes the
-                // figure away within the minute instead of up to ClockInterval later.
-                return _cached = new SpProSnapshot(DateTimeOffset.Now, live, _clock, null, unit,
-                                                   Drift(host, _clockDriftSeconds), _clockReadAt, host,
-                                                   _today, _todayReadAt, _blocks, _blocksReadAt,
-                                                   _logs, _logsCheckedAt, _liveReadAt);
+                _fullMayYield = true;
+                return await ReadFullAsync(cancellationToken).ConfigureAwait(false);
             }
-            catch (OperationCanceledException) when (cancellationToken.IsCancellationRequested)
+            finally
             {
-                throw;
-            }
-            catch (Exception ex)
-            {
-                // Drop the link so the next request reconnects cleanly rather than reusing a broken one.
-                Log?.Invoke($"sp pro read failed: {ex.Message}");
-                await CloseAsync().ConfigureAwait(false);
-                return _cached = new SpProSnapshot(DateTimeOffset.Now, _cached?.Live, _cached?.InverterClock,
-                                                   ex.Message, _cached?.Unit, Drift(host, _cached?.ClockDriftSeconds),
-                                                   _cached?.ClockReadAt, host, _cached?.Today, _cached?.TodayReadAt,
-                                                   _cached?.Blocks, _cached?.BlocksReadAt,
-                                                   _cached?.Logs, _cached?.LogsCheckedAt, _liveReadAt);
+                _fullMayYield = false;
+                _gate.Release();
             }
         }
         finally
         {
-            _gate.Release();
+            _fullGate.Release();
+        }
+    }
+
+    /// <summary>The body of <see cref="ReadAsync"/>; runs holding both gates.</summary>
+    private async Task<SpProSnapshot> ReadFullAsync(CancellationToken cancellationToken)
+    {
+        // Cheap and cached; it never throws, so it is safe to have in hand for the error path too.
+        var host = _hostClock.Read();
+        SpProClient? client = null;
+
+        try
+        {
+            client = await EnsureConnectedAsync(cancellationToken).ConfigureAwait(false);
+            if (_live is null || LiveInterval <= TimeSpan.Zero
+                || DateTimeOffset.Now - _liveReadAt >= LiveInterval)
+            {
+                _live = await client.ReadLiveAsync(cancellationToken).ConfigureAwait(false);
+                _liveReadAt = DateTimeOffset.Now;
+            }
+            var live = _live;
+            var unit = await client.ReadUnitInfoAsync(cancellationToken).ConfigureAwait(false);
+
+            if (_clock is null || DateTimeOffset.Now - _clockReadAt >= ClockInterval)
+            {
+                _clock = (await client.ReadClockAsync(cancellationToken).ConfigureAwait(false)).Time;
+                _clockReadAt = DateTimeOffset.Now;
+                // Drift is only meaningful at the instant it was measured, so capture it here
+                // rather than letting a consumer compare a stale timestamp against "now".
+                // DateTime.Now is this host's clock, which is why the measurement is only
+                // reported while that clock is known to be disciplined.
+                _clockDriftSeconds = Drift(host, SpProScaling.Round((_clock.Value - DateTime.Now).TotalSeconds, 1));
+            }
+
+            if (_today is null || DateTimeOffset.Now - _todayReadAt >= TodayInterval)
+            {
+                _today = await client.ReadTodayAsync(cancellationToken).ConfigureAwait(false);
+                _todayReadAt = DateTimeOffset.Now;
+            }
+
+            if (_blocks is null || DateTimeOffset.Now - _blocksReadAt >= BlockSweepInterval)
+            {
+                _blocks = await client.ReadAllBlocksAsync(cancellationToken).ConfigureAwait(false);
+                _blocksReadAt = DateTimeOffset.Now;
+            }
+
+            if (_logs is null || DateTimeOffset.Now - _logsCheckedAt >= LogCheckInterval)
+            {
+                // The watcher outlives connections (it remembers which records it has already
+                // captured), so point it at the current one. Holding on to the first client meant
+                // that after any reconnect every log check hit a disposed stream, failed the whole
+                // read, dropped the link, and did the same again on the next request: a loop that
+                // starved every consumer of the full snapshot until the process restarted.
+                _logWatcher ??= new SpProLogWatcher(client) { Log = Log };
+                _logWatcher.Client = client;
+                var updates = await _logWatcher.PollAsync(cancellationToken).ConfigureAwait(false);
+                // Carry forward the last records seen for each log, so a consumer polling
+                // faster than the check interval still sees them rather than an empty list.
+                _logs = Merge(_logs, updates);
+                _logsCheckedAt = DateTimeOffset.Now;
+            }
+
+            // Re-check at probe cadence rather than clock-read cadence, so losing NTP takes the
+            // figure away within the minute instead of up to ClockInterval later.
+            return _cached = new SpProSnapshot(DateTimeOffset.Now, live, _clock, null, unit,
+                                               Drift(host, _clockDriftSeconds), _clockReadAt, host,
+                                               _today, _todayReadAt, _blocks, _blocksReadAt,
+                                               _logs, _logsCheckedAt, _liveReadAt);
+        }
+        catch (OperationCanceledException) when (cancellationToken.IsCancellationRequested)
+        {
+            throw;
+        }
+        catch (Exception ex)
+        {
+            // Drop the link so the next request reconnects cleanly rather than reusing a broken one,
+            // but only if it is still the one this read used: while the link was lent out, a fast
+            // read may already have dropped it and another opened a fresh one.
+            Log?.Invoke($"sp pro read failed: {ex.Message}");
+            if (client is null || ReferenceEquals(_client, client)) await CloseAsync().ConfigureAwait(false);
+            return _cached = new SpProSnapshot(DateTimeOffset.Now, _cached?.Live, _cached?.InverterClock,
+                                               ex.Message, _cached?.Unit, Drift(host, _cached?.ClockDriftSeconds),
+                                               _cached?.ClockReadAt, host, _cached?.Today, _cached?.TodayReadAt,
+                                               _cached?.Blocks, _cached?.BlocksReadAt,
+                                               _cached?.Logs, _cached?.LogsCheckedAt, _liveReadAt);
         }
     }
 
@@ -302,7 +365,10 @@ public sealed class SpProSession(Func<Task<ISpProTransport>> openTransport, stri
         if (_client is not null) return _client;
         Log?.Invoke("connecting to the SP PRO ...");
         var transport = await openTransport().ConfigureAwait(false);
-        var client = new SpProClient(transport); // read-only
+        var client = new SpProClient(transport) // read-only
+        {
+            BeforeRead = LendLinkToFastReadsAsync,
+        };
         try
         {
             var info = await client.ConnectAsync(password, cancellationToken).ConfigureAwait(false);
@@ -329,5 +395,6 @@ public sealed class SpProSession(Func<Task<ISpProTransport>> openTransport, stri
     {
         await CloseAsync().ConfigureAwait(false);
         _gate.Dispose();
+        _fullGate.Dispose();
     }
 }
