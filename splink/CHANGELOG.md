@@ -1,5 +1,13 @@
 # Changelog
 
+## 0.2.0
+- `/fast` now carries every power figure a dispatcher reacts to: battery volts and
+  kW (`battery_volts`, `battery_kilowatts`) alongside SoC, load, battery current and
+  charger state, plus each Fronius inverter's AC power (`fronius[].power_watts`,
+  `taken_at`) and `solar_total_watts`. A slow inverter can't hold up the SP PRO
+  figures: after 1.5 s its previous reading is served, with its own timestamp.
+  Energy counters, configuration and the clock stay on `/`.
+
 ## 0.1.1
 - Fix: after the SP PRO link reconnected, the log watcher kept reading through the old,
   disposed connection, so every full read failed ("Cannot access a disposed object") and
