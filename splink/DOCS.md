@@ -44,7 +44,7 @@ http://<hostname>:8080/fast      every power figure: SoC, load, battery V/A/kW, 
                                  each Fronius unit's AC power; cheap enough to poll every second
 http://<hostname>:8080/sppro     SP PRO only
 http://<hostname>:8080/fronius   Fronius only (404 if none are configured)
-http://<hostname>:8080/health    200 when the SP PRO reads, 503 when it doesn't
+http://<hostname>:8080/health    splink's own state, from memory: 503 only when splink is wedged
 http://<hostname>:8080/metrics   Prometheus text format
 ```
 
@@ -61,6 +61,31 @@ units are polled only every `fronius_idle_interval` seconds (30) and the cached 
 served in between, with its `taken_at`. The first poll that shows a string voltage rising
 or any power goes back to polling on demand. The log notes each switch. Requests ask for
 gzip, which shrinks each Solar API reply about fourfold.
+
+## Stuck reads and /health
+
+Every SP PRO round trip has a hard deadline (`round_trip_timeout`, 5 s). A read that misses
+it fails, the connection is closed and the next request reconnects. A supervisor also
+watches the session lock: if one reader holds it for `lock_limit` seconds (30) with no
+response arriving, splink logs `SP PRO LINK STUCK: ...`, closes the connection, fails that
+reader and frees the lock. The old connection is always closed before a new one is opened,
+so there is never a second SP PRO session.
+
+`/health` answers from memory and never touches the SP PRO, so it stays instant while a read
+hangs. It reports `status` (`ok`, `degraded` or `wedged`), the last successful read (fast and
+full), the last attempt, the last error and whether it was a connection error, consecutive
+failures, whether requests are arriving, how long the lock has been held and by what, and
+how many link resets and deadline misses there have been. It returns:
+
+- **200 `ok`**: the last read worked.
+- **200 `degraded`**: reads are failing, for example because the SP PRO is unreachable (4G
+  or the tunnel is down). Restarting the add-on would not help, so the watchdog leaves it alone.
+- **503 `wedged`**: splink itself is stuck. Either the lock has been held past `lock_limit`
+  and the supervisor could not free it, or requests keep arriving and none has been
+  answered for `stall_limit` seconds (180) while the failures are not connection errors.
+
+The add-on's watchdog checks `/health`. The Supervisor polls it every 2 minutes, allows 10 s,
+treats any status from 300 up as a miss, and restarts the add-on after two misses in a row.
 
 The port is not published on the host. To reach it from outside Home Assistant, set a host
 port under **Network**. The API has no authentication, so think before you do.
@@ -114,6 +139,9 @@ measurement (`sp_pro.ac_coupled`) is still there.
 | `fast_cache` | `1` | seconds a `/fast` reading is reused |
 | `fronius_cache` | `2` | seconds a Fronius reading is reused while producing |
 | `fronius_idle_interval` | `30` | seconds between Fronius polls while every inverter is asleep; `0` = off |
+| `round_trip_timeout` | `5` | hard limit on one SP PRO round trip, retries included; `0` = off |
+| `lock_limit` | `30` | seconds the SP PRO lock may be held with no response before it is broken; `0` = off |
+| `stall_limit` | `180` | seconds of unanswered requests before `/health` says wedged; `0` = off |
 | `cache` | unset | override of the short cache the other endpoints answer from |
 | `allow_raw` | `false` | enable `/raw`; it answers only requests from inside the container |
 | `log_level` | `info` | `debug` hex-dumps every frame (very noisy) |
@@ -129,8 +157,9 @@ If splink already runs on another machine (for example a Raspberry Pi with the
 1. Install this add-on and configure it, but leave it stopped (Start on boot: off).
 2. Stop the old bridge and anything that would restart it (`sudo systemctl stop splink`,
    plus any watchdog that restarts it or reboots when it is unreachable).
-3. Start the add-on and check `http://<hostname>:8080/health` returns `ok` (from another
-   add-on, or the SSH add-on: `curl http://<hostname>:8080/health`).
+3. Start the add-on and check `http://<hostname>:8080/sppro` returns a reading (from another
+   add-on, or the SSH add-on: `curl http://<hostname>:8080/sppro`). `/health` only reports
+   splink's own state and doesn't read the SP PRO.
 4. Turn **Start on boot** on (and the watchdog, if you want it).
 5. Point your consumers at `http://<hostname>:8080/`.
 6. Disable the old bridge (`sudo systemctl disable splink`) so a reboot doesn't bring it back.

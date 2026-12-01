@@ -61,6 +61,22 @@ configuration:
     description: >-
       While every inverter is asleep (no AC power, strings near 0 V), poll this often instead.
       Polling resumes as soon as the strings come up. 0 turns the back-off off.
+  round_trip_timeout:
+    name: Round-trip deadline (s)
+    description: >-
+      Hard limit on one SP PRO request and response, retries included. A read that misses it
+      fails, the connection is dropped and the next request reconnects. 0 turns it off.
+  lock_limit:
+    name: Stuck-lock limit (s)
+    description: >-
+      If one reader holds the SP PRO link this long with no response arriving, splink logs it,
+      closes the connection, fails that reader and frees the link. 0 turns the supervisor off.
+  stall_limit:
+    name: Stall limit (s)
+    description: >-
+      /health returns 503 (and the watchdog restarts the add-on) when requests keep arriving
+      and none is answered for this long, unless the SP PRO is simply unreachable. 0 turns
+      that rule off.
   cache:
     name: Response cache (s)
     description: Optional override of the short cache every other endpoint answers from.

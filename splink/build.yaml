@@ -6,4 +6,4 @@ build_from:
   aarch64: mcr.microsoft.com/dotnet/runtime:10.0-alpine
   amd64: mcr.microsoft.com/dotnet/runtime:10.0-alpine
 args:
-  SPLINK_REF: 6b3e0f60211ed4837dd1397e72feb66207839087
+  SPLINK_REF: 85226eec46604f950c55c5d34525bf05c1a8d343

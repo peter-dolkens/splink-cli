@@ -1,6 +1,6 @@
 # Home Assistant add-on manifest. Installs into a supervised HAOS instance.
 name: splink
-version: "0.3.0"
+version: "0.3.1"
 slug: splink
 description: >-
   Read-only bridge for a Selectronic SP PRO: serves its live data, today's
@@ -14,10 +14,13 @@ arch:
 init: false
 startup: services
 boot: auto
-# Restart the add-on if the HTTP listener stops accepting connections. A plain TCP
-# check on purpose: /health returns 503 while the inverter is unreachable, and
-# restarting the process does not fix an unreachable inverter.
-watchdog: tcp://[HOST]:[PORT:8080]
+# Restart the add-on when splink itself is wedged. /health answers from memory (never
+# from the SP PRO link) and returns 503 only when the session lock is stuck past
+# lock_limit or requests go unanswered for stall_limit without connection errors. An
+# unreachable SP PRO is 200 "degraded": restarting cannot fix a 4G link or a tunnel.
+# The Supervisor polls every 120 s, allows 10 s, treats any status >= 300 as a miss
+# and restarts after two misses in a row.
+watchdog: http://[HOST]:[PORT:8080]/health
 # USB setups: maps the host's serial devices into the container.
 uart: true
 # /config holds an optional bridge.json (Fronius list), see DOCS.md.
@@ -47,6 +50,9 @@ options:
   fast_cache: 1
   fronius_cache: 2
   fronius_idle_interval: 30
+  round_trip_timeout: 5
+  lock_limit: 30
+  stall_limit: 180
   allow_raw: false
   log_level: info
 
@@ -71,6 +77,9 @@ schema:
   fast_cache: float(0,)
   fronius_cache: float(0,)?
   fronius_idle_interval: float(0,)?
+  round_trip_timeout: float(0,)?
+  lock_limit: float(0,)?
+  stall_limit: float(0,)?
   cache: float(0,)?
   allow_raw: bool
   log_level: list(info|debug)

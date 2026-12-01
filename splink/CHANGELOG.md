@@ -1,5 +1,22 @@
 # Changelog
 
+## 0.3.1
+- Stuck SP PRO reads now heal themselves. Every round trip has a hard deadline
+  (`round_trip_timeout`, 5 s) that holds even if the connection ignores cancellation. A
+  missed deadline drops the connection, and the next request reconnects.
+- A supervisor watches the SP PRO session lock. If one reader holds it for `lock_limit`
+  (30 s) with no response arriving, it logs `SP PRO LINK STUCK`, closes the connection,
+  fails that reader and frees the lock. It works alongside the 0.3.0 link lending and the
+  log watcher. The old connection is always closed before a new one opens, so there is
+  still only one SP PRO session.
+- `/health` no longer reads the SP PRO. It answers at once from memory, with diagnostics:
+  last success (fast and full), last attempt, last error, consecutive failures, request
+  flow, lock holder and age, link resets and deadline misses. It returns 503 only when
+  splink is wedged: the lock is stuck past `lock_limit`, or requests go unanswered for
+  `stall_limit` (180 s) without connection errors. An unreachable SP PRO is 200 `degraded`.
+- The watchdog now checks `http://[HOST]:[PORT:8080]/health` instead of only the TCP port.
+- New options `round_trip_timeout`, `lock_limit` and `stall_limit`.
+
 ## 0.3.0
 - `/fast` no longer queues behind slow reads. A full read lends the SP PRO link to a
   waiting `/fast` between its round trips, so a due block sweep (nine round trips) or the
