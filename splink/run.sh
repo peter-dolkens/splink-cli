@@ -49,7 +49,7 @@ else
   log "no Fronius inverters configured: serving the SP PRO only"
 fi
 
-for key in idle_timeout live_interval today_interval clock_interval sweep_interval log_interval fast_cache cache; do
+for key in idle_timeout live_interval today_interval clock_interval sweep_interval log_interval fast_cache fronius_cache fronius_idle_interval cache; do
   value=$(opt ".$key")
   [ -n "$value" ] && set -- "$@" "--$(echo "$key" | tr _ -)" "$value"
 done

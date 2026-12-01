@@ -1,6 +1,6 @@
 # Home Assistant add-on manifest. Installs into a supervised HAOS instance.
 name: splink
-version: "0.2.0"
+version: "0.3.0"
 slug: splink
 description: >-
   Read-only bridge for a Selectronic SP PRO: serves its live data, today's
@@ -45,6 +45,8 @@ options:
   sweep_interval: 1800
   log_interval: 3600
   fast_cache: 1
+  fronius_cache: 2
+  fronius_idle_interval: 30
   allow_raw: false
   log_level: info
 
@@ -67,6 +69,8 @@ schema:
   sweep_interval: float(0,)
   log_interval: float(0,)
   fast_cache: float(0,)
+  fronius_cache: float(0,)?
+  fronius_idle_interval: float(0,)?
   cache: float(0,)?
   allow_raw: bool
   log_level: list(info|debug)

@@ -1,9 +1,9 @@
 # The Supervisor builds this add-on on the device. Its build context is this folder,
 # which does not contain the source, so the Dockerfile fetches the repository at
-# SPLINK_REF: cdf0f15c552116a091b9975829d2995de40051c1
+# SPLINK_REF: the commit whose src/ this add-on version ships. Bump it (to a pushed
 # commit) whenever src/ changes; CI warns when it falls behind.
 build_from:
   aarch64: mcr.microsoft.com/dotnet/runtime:10.0-alpine
   amd64: mcr.microsoft.com/dotnet/runtime:10.0-alpine
 args:
-  SPLINK_REF: cdf0f15c552116a091b9975829d2995de40051c1
+  SPLINK_REF: 6b3e0f60211ed4837dd1397e72feb66207839087

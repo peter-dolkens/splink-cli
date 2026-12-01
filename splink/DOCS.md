@@ -48,10 +48,19 @@ http://<hostname>:8080/health    200 when the SP PRO reads, 503 when it doesn't
 http://<hostname>:8080/metrics   Prometheus text format
 ```
 
-`/fast` reads 17 SP PRO registers in two round trips (cached for `fast_cache`). The
-Fronius figures come from the same 2-second single-flight cache as `/`; if an inverter
-hasn't answered within 1.5 s, `/fast` serves its previous reading, whose `taken_at` shows
-its age. Energy counters, configuration and the clock stay on `/` (slow path).
+`/fast` reads the SP PRO in one round trip (46 registers, cached for `fast_cache`). It never
+waits behind a slow read: a full read on `/` lends the link to a waiting `/fast` between
+its own round trips, so a due block sweep or log check delays `/fast` by at most one
+round trip. There is still only ever one SP PRO session. The Fronius figures come from
+the same single-flight cache as `/` (`fronius_cache`, 2 s); if an inverter hasn't
+answered within 1.5 s, `/fast` serves its previous reading, whose `taken_at` shows its
+age. Energy counters, configuration and the clock stay on `/` (slow path).
+
+At night, once every inverter reports no AC power and its strings near 0 V, the Fronius
+units are polled only every `fronius_idle_interval` seconds (30) and the cached reading is
+served in between, with its `taken_at`. The first poll that shows a string voltage rising
+or any power goes back to polling on demand. The log notes each switch. Requests ask for
+gzip, which shrinks each Solar API reply about fourfold.
 
 The port is not published on the host. To reach it from outside Home Assistant, set a host
 port under **Network**. The API has no authentication, so think before you do.
@@ -103,6 +112,8 @@ measurement (`sp_pro.ac_coupled`) is still there.
 | `sweep_interval` | `1800` | seconds between block sweeps (`?blocks=true`) |
 | `log_interval` | `3600` | seconds between logged-data checks (`?logs=true`) |
 | `fast_cache` | `1` | seconds a `/fast` reading is reused |
+| `fronius_cache` | `2` | seconds a Fronius reading is reused while producing |
+| `fronius_idle_interval` | `30` | seconds between Fronius polls while every inverter is asleep; `0` = off |
 | `cache` | unset | override of the short cache the other endpoints answer from |
 | `allow_raw` | `false` | enable `/raw`; it answers only requests from inside the container |
 | `log_level` | `info` | `debug` hex-dumps every frame (very noisy) |

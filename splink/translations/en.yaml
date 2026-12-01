@@ -53,6 +53,14 @@ configuration:
   fast_cache:
     name: Fast cache (s)
     description: How long a /fast reading is reused.
+  fronius_cache:
+    name: Fronius cache (s)
+    description: How long a Fronius reading is reused while the inverters are producing.
+  fronius_idle_interval:
+    name: Fronius night interval (s)
+    description: >-
+      While every inverter is asleep (no AC power, strings near 0 V), poll this often instead.
+      Polling resumes as soon as the strings come up. 0 turns the back-off off.
   cache:
     name: Response cache (s)
     description: Optional override of the short cache every other endpoint answers from.
