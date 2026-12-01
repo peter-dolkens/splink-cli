@@ -171,7 +171,13 @@ internal sealed class JsonServer(SpProSession sppro, int port, FroniusService? f
                     // Just the shedding-relevant readings, from a 14-register read rather than
                     // the full block, so this can be polled every second without the cost of a
                     // whole snapshot.
+                    // The Fronius units' AC power rides along so every power figure a dispatch
+                    // decision turns on comes from one cheap request. Their read runs alongside
+                    // the SP PRO's (different links) and is bounded: a slow inverter yields its
+                    // last reading, with its own taken_at, rather than holding up SoC and load.
+                    var frTask = fronius?.ReadWithinAsync(FastFroniusBudget, cancellationToken);
                     var fast = await sppro.ReadFastAsync(cancellationToken).ConfigureAwait(false);
+                    var fr = frTask is null ? null : await frTask.ConfigureAwait(false);
                     if (fast is null)
                     {
                         status = 503;
@@ -185,10 +191,21 @@ internal sealed class JsonServer(SpProSession sppro, int port, FroniusService? f
                         inverter_kilowatts = Round(fast.InverterAcKilowatts, 3),
                         battery_soc_percent = Round(fast.BatterySoCPercent, 3),
                         battery_amps = Round(fast.BatteryAmps, 2),
+                        battery_volts = Round(fast.BatteryVolts, 2),
+                        battery_kilowatts = Round(fast.BatteryKilowatts, 3),
                         dc_amps = Round(fast.DcAmps, 2),
                         charger = fast.ChargerState,
                         inverter_mode = fast.InverterMode,
                         ac_source_status = fast.AcSourceStatus,
+                        fronius = fr?.Select(f => new
+                        {
+                            name = f.Name,
+                            healthy = f.Healthy,
+                            error = f.Error,
+                            taken_at = f.TakenAt,
+                            power_watts = Round(f.Reading?.AcPowerWatts, 1),
+                        }),
+                        solar_total_watts = TotalSolarWatts(fr),
                     }, Json);
                     break;
                 }
@@ -558,5 +575,8 @@ internal sealed class JsonServer(SpProSession sppro, int port, FroniusService? f
     }
 
     // Half away from zero, as SP LINK rounds; see SpProScaling.Round.
+    /// <summary>How long /fast waits for the Fronius round before serving the previous one.</summary>
+    private static readonly TimeSpan FastFroniusBudget = TimeSpan.FromMilliseconds(1500);
+
     private static double? Round(double? v, int places) => SpProScaling.Round(v, places);
 }

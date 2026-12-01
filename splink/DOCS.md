@@ -40,12 +40,18 @@ The API listens on `http_port` (8080) on the internal add-on network. Use the
 
 ```
 http://<hostname>:8080/          SP PRO snapshot (+ Fronius, if configured)
-http://<hostname>:8080/fast      SoC, load, battery current: cheap enough to poll every second
+http://<hostname>:8080/fast      every power figure: SoC, load, battery V/A/kW, charger, and
+                                 each Fronius unit's AC power; cheap enough to poll every second
 http://<hostname>:8080/sppro     SP PRO only
 http://<hostname>:8080/fronius   Fronius only (404 if none are configured)
 http://<hostname>:8080/health    200 when the SP PRO reads, 503 when it doesn't
 http://<hostname>:8080/metrics   Prometheus text format
 ```
+
+`/fast` reads 17 SP PRO registers in two round trips (cached for `fast_cache`). The
+Fronius figures come from the same 2-second single-flight cache as `/`; if an inverter
+hasn't answered within 1.5 s, `/fast` serves its previous reading, whose `taken_at` shows
+its age. Energy counters, configuration and the clock stay on `/` (slow path).
 
 The port is not published on the host. To reach it from outside Home Assistant, set a host
 port under **Network**. The API has no authentication, so think before you do.

@@ -16,6 +16,12 @@ public sealed record SpProFastReading
 
     public double? BatterySoCPercent { get; init; }
     public double BatteryAmps { get; init; }
+
+    /// <summary>Battery voltage, so battery power can be given on the fast path too.</summary>
+    public double BatteryVolts { get; init; }
+
+    /// <summary>Battery power in kW (volts x amps, as the full read derives it); positive is charging.</summary>
+    public double BatteryKilowatts => BatteryVolts * BatteryAmps / 1000.0;
     public double DcAmps { get; init; }
     public string ChargerState { get; init; } = "";
     public string InverterMode { get; init; } = "";
@@ -46,6 +52,7 @@ public static class SpProFastData
             BatterySoCPercent = SpProScaling.Percent(At(41)),
             DcAmps = scale.DcAmps(At(43)),
             BatteryAmps = scale.DcAmps32(At(44), At(45)),
+            BatteryVolts = scale.ToDcVolts(At(4)),
         };
     }
 }

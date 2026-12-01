@@ -314,6 +314,8 @@ public class FastReadTests
     private static Dictionary<int, ushort> Words() => new()
     {
         [0] = 233, [1] = 0,          // inverter AC power, 32-bit
+        [2] = 0, [3] = 0,
+        [4] = 5200,                  // battery volts
         [34] = 0, [35] = 0,          // AC load power, 32-bit
         [36] = 4,                    // charger: Return to Float
         [37] = 2,                    // inverter mode: On
@@ -329,7 +331,7 @@ public class FastReadTests
         // The windows and the decoder have to agree, or a field silently throws at runtime.
         var covered = SpProRegisters.FastWindows
             .SelectMany(w => Enumerable.Range(w.Offset, w.Count)).ToHashSet();
-        foreach (var needed in new[] { 0, 1, 34, 35, 36, 37, 40, 41, 43, 44, 45 })
+        foreach (var needed in new[] { 0, 1, 4, 34, 35, 36, 37, 40, 41, 43, 44, 45 })
             Assert.Contains(needed, covered);
     }
 
@@ -337,9 +339,12 @@ public class FastReadTests
     public void Reads_far_fewer_registers_than_the_whole_block()
     {
         var registers = SpProRegisters.FastWindows.Sum(w => w.Count);
-        Assert.Equal(14, registers);
-        Assert.True(registers * 6 < SpProRegisters.NowBlockWordCount,
-                    "the fast path should be at least six times cheaper, or it is not worth having");
+        Assert.Equal(17, registers);
+        // Round trips dominate the cost over a slow link, and it is two either way; the
+        // register count only has to stay well under the 85-word block.
+        Assert.Equal(2, SpProRegisters.FastWindows.Length);
+        Assert.True(registers * 4 < SpProRegisters.NowBlockWordCount,
+                    "the fast path should read at least four times fewer registers, or it is not worth having");
     }
 
     [Fact]
@@ -354,6 +359,20 @@ public class FastReadTests
         Assert.Equal(100.0, fast.BatterySoCPercent!.Value, 3);
         Assert.Equal(0.68, fast.BatteryAmps, 2);
         Assert.Equal(-0.73, fast.DcAmps, 2);
+        Assert.Equal(Scale.ToDcVolts(5200), fast.BatteryVolts, 3);
+        Assert.Equal(fast.BatteryVolts * fast.BatteryAmps / 1000.0, fast.BatteryKilowatts, 6);
+    }
+
+    [Fact]
+    public void Battery_power_matches_the_full_block()
+    {
+        var words = new ushort[SpProRegisters.NowBlockWordCount];
+        foreach (var (i, v) in Words()) words[i] = v;
+        var full = SpProLiveData.Decode(words, Scale);
+        var fast = SpProFastData.Decode(Words(), Scale);
+        Assert.Equal(full.BatteryVolts, fast.BatteryVolts, 6);
+        Assert.Equal(full.BatteryAmps, fast.BatteryAmps, 6);
+        Assert.Equal(full.BatteryKilowatts, fast.BatteryKilowatts, 6);
     }
 
     [Fact]

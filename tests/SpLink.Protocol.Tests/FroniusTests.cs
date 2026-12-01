@@ -144,6 +144,33 @@ public class FroniusTests
         }
     }
 
+    [Fact]
+    public async Task A_slow_round_serves_the_last_reading_within_the_budget()
+    {
+        await using var server = new FakeFronius(RealResponse) { DelayMs = 3000 };
+        var service = new FroniusService([new FroniusInverterConfig("a", server.Host)]) { CacheFor = TimeSpan.Zero };
+        await using (service)
+        {
+            // Nothing read yet and the inverter is slow: nothing to give, rather than waiting.
+            var started = DateTimeOffset.Now;
+            Assert.Null(await service.ReadWithinAsync(TimeSpan.FromMilliseconds(100)));
+            Assert.True(DateTimeOffset.Now - started < TimeSpan.FromMilliseconds(2000));
+
+            var first = (await service.ReadAllAsync()).Single();   // let a round complete
+            Assert.True(first.Healthy);
+
+            started = DateTimeOffset.Now;
+            var served = await service.ReadWithinAsync(TimeSpan.FromMilliseconds(100));
+            Assert.True(DateTimeOffset.Now - started < TimeSpan.FromMilliseconds(2000));
+            Assert.Equal(first.TakenAt, Assert.Single(served!).TakenAt);   // the previous round, with its own age
+
+            server.DelayMs = 0;
+            await service.ReadAllAsync();   // the slow round finishes and a fast one follows
+            var fresh = await service.ReadWithinAsync(TimeSpan.FromSeconds(5));
+            Assert.True(Assert.Single(fresh!).TakenAt > first.TakenAt);
+        }
+    }
+
     [Theory]
     [InlineData("a=1.2.3.4", 1)]
     [InlineData("a=1.2.3.4,b=5.6.7.8", 2)]
@@ -165,7 +192,7 @@ public class FroniusTests
         private int _requests;
 
         /// <summary>Artificial latency, so concurrency behaviour is observable.</summary>
-        public int DelayMs { get; init; }
+        public int DelayMs { get; set; }
 
         public FakeFronius(string body)
         {

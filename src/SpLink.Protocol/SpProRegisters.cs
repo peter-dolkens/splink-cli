@@ -40,7 +40,7 @@ public static class SpProRegisters
     /// when the same reading is wanted every second rather than every twenty.
     /// </para>
     /// </summary>
-    public static readonly (int Offset, int Count)[] FastWindows = [(0, 2), (34, 12)];
+    public static readonly (int Offset, int Count)[] FastWindows = [(0, 5), (34, 12)];
 
     /// <summary>4 words: model, 32-bit serial number, hardware revision.</summary>
     public const uint UnitInfo = 41053;

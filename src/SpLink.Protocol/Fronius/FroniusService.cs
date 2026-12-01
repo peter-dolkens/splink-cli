@@ -53,6 +53,30 @@ public sealed class FroniusService : IAsyncDisposable
     /// most one round of requests per <see cref="CacheFor"/> window however often we are called.
     /// </para>
     /// </summary>
+    /// <summary>The last completed round of readings, however old (each carries its own taken_at), or null before the first. Never fetches.</summary>
+    public IReadOnlyList<FroniusResult>? Latest
+    {
+        get { lock (_gate) return _cached; }
+    }
+
+    /// <summary>
+    /// <see cref="ReadAllAsync"/> with a deadline, for callers that must not be held up by a slow
+    /// inverter (the fast path). If the round has not finished within <paramref name="budget"/>
+    /// this returns <see cref="Latest"/> instead; the round carries on and refreshes the cache for
+    /// the next caller. Each result keeps its own timestamp, so a consumer can see it is older.
+    /// </summary>
+    public async Task<IReadOnlyList<FroniusResult>?> ReadWithinAsync(TimeSpan budget, CancellationToken cancellationToken = default)
+    {
+        var round = ReadAllAsync(CancellationToken.None);
+        if (!round.IsCompleted)
+        {
+            try { await Task.WhenAny(round, Task.Delay(budget, cancellationToken)).ConfigureAwait(false); }
+            catch (OperationCanceledException) { }
+            if (!round.IsCompleted) return Latest;
+        }
+        return await round.ConfigureAwait(false);
+    }
+
     public Task<IReadOnlyList<FroniusResult>> ReadAllAsync(CancellationToken cancellationToken = default)
     {
         lock (_gate)
