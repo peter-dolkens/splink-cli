@@ -22,3 +22,16 @@ public class SpProClockException(string message, Exception inner) : SpProExcepti
 
 /// <summary>A write was attempted on a client that is in read-only mode.</summary>
 public class SpProReadOnlyException(string message) : SpProException(message);
+
+/// <summary>
+/// A round trip did not finish within its hard deadline (<see cref="SpProClient.RoundTripDeadline"/>),
+/// whether or not the transport honoured cancellation. The connection is unusable afterwards: every
+/// later round trip on it fails at once, so the owner drops it and reconnects.
+/// </summary>
+public class SpProDeadlineException(string message) : SpProTimeoutException(message);
+
+/// <summary>
+/// The session's supervisor found the link stuck (the session lock held with no progress, or a round
+/// trip far past its deadline), dropped the connection and released the lock under the caller.
+/// </summary>
+public class SpProLinkResetException(string message) : SpProException(message);

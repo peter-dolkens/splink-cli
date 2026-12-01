@@ -49,7 +49,7 @@ public sealed class SpProClient(ISpProTransport transport, bool allowWrites = fa
     /// </summary>
     public async Task<SpProConnectionInfo> ConnectAsync(string password = SpProLogin.DefaultPassword, CancellationToken cancellationToken = default)
     {
-        var portResponse = await Channel.ExchangeAsync(SpProFrame.BuildRead(SpProRegisters.LinkPort, 1), cancellationToken).ConfigureAwait(false);
+        var portResponse = await ExchangeAsync(SpProFrame.BuildRead(SpProRegisters.LinkPort, 1), cancellationToken).ConfigureAwait(false);
         if (portResponse[2] == 0x5A && portResponse[3] == 0x5A && portResponse[4] == 0x5A && portResponse[5] == 0x5A)
             throw new SpProMultiPhaseBlockedException("Connection refused: in a Powerchain system connect to the L1 System Manager SP PRO");
 
@@ -58,18 +58,18 @@ public sealed class SpProClient(ISpProTransport transport, bool allowWrites = fa
 
         if (port == 0xFFFF)
         {
-            var challengeResponse = await Channel.ExchangeAsync(SpProFrame.BuildRead(SpProRegisters.LoginChallenge, 8), cancellationToken).ConfigureAwait(false);
+            var challengeResponse = await ExchangeAsync(SpProFrame.BuildRead(SpProRegisters.LoginChallenge, 8), cancellationToken).ConfigureAwait(false);
             var challenge = challengeResponse.AsSpan(SpProFrame.HeaderLength, SpProLogin.ChallengeLength);
             var answer = SpProLogin.ComputeResponseWords(challenge, password);
 
-            await Channel.ExchangeAsync(SpProFrame.BuildWrite(SpProRegisters.LoginChallenge, answer), cancellationToken).ConfigureAwait(false);
+            await ExchangeAsync(SpProFrame.BuildWrite(SpProRegisters.LoginChallenge, answer), cancellationToken).ConfigureAwait(false);
 
-            var result = await Channel.ExchangeAsync(SpProFrame.BuildRead(SpProRegisters.LoginResult, 1), cancellationToken).ConfigureAwait(false);
+            var result = await ExchangeAsync(SpProFrame.BuildRead(SpProRegisters.LoginResult, 1), cancellationToken).ConfigureAwait(false);
             if (result[SpProFrame.HeaderLength] != 1)
                 throw new SpProLoginException("SP PRO login failed: incorrect password");
             loggedIn = true;
 
-            portResponse = await Channel.ExchangeAsync(SpProFrame.BuildRead(SpProRegisters.LinkPort, 1), cancellationToken).ConfigureAwait(false);
+            portResponse = await ExchangeAsync(SpProFrame.BuildRead(SpProRegisters.LinkPort, 1), cancellationToken).ConfigureAwait(false);
             port = BinaryPrimitives.ReadUInt16LittleEndian(portResponse.AsSpan(SpProFrame.HeaderLength, 2));
         }
 
@@ -79,7 +79,7 @@ public sealed class SpProClient(ISpProTransport transport, bool allowWrites = fa
             2 => SpProRegisters.Port2BaudCode,
             _ => throw new SpProProtocolException($"Unexpected SP PRO link port {port} (expected 1 or 2)"),
         };
-        var baudResponse = await Channel.ExchangeAsync(SpProFrame.BuildRead(baudRegister, 1), cancellationToken).ConfigureAwait(false);
+        var baudResponse = await ExchangeAsync(SpProFrame.BuildRead(baudRegister, 1), cancellationToken).ConfigureAwait(false);
         int baudCode = baudResponse[SpProFrame.HeaderLength];
         var baudDescription = SpProRegisters.BaudCodeToString(baudCode);
         if (baudDescription is "Auto" or "Error")
@@ -88,6 +88,77 @@ public sealed class SpProClient(ISpProTransport transport, bool allowWrites = fa
         _linkPort = port;
         Connection = new SpProConnectionInfo(port, baudCode, baudDescription, loggedIn);
         return Connection;
+    }
+
+    /// <summary>
+    /// A hard limit on one round trip (request, retries and response), or zero for none. Enforced
+    /// even when the transport ignores cancellation: the caller gets <see cref="SpProDeadlineException"/>
+    /// when it passes, the stuck exchange is abandoned, and the connection is marked
+    /// <see cref="TimedOut"/> so nothing else is read through it. The owner then drops it.
+    /// </summary>
+    public TimeSpan RoundTripDeadline { get; set; } = TimeSpan.Zero;
+
+    /// <summary>True once a round trip has missed <see cref="RoundTripDeadline"/>; every later one fails at once.</summary>
+    public bool TimedOut => Volatile.Read(ref _timedOut);
+    private bool _timedOut;
+
+    private long _inFlightSinceTicks;
+    private long _lastRoundTripTicks;
+
+    /// <summary>When the round trip now on the wire started, or null when none is.</summary>
+    public DateTimeOffset? InFlightSince =>
+        Interlocked.Read(ref _inFlightSinceTicks) is var t and not 0 ? new DateTimeOffset(t, TimeSpan.Zero) : null;
+
+    /// <summary>When the last round trip on this connection completed, or null before the first.</summary>
+    public DateTimeOffset? LastRoundTripAt =>
+        Interlocked.Read(ref _lastRoundTripTicks) is var t and not 0 ? new DateTimeOffset(t, TimeSpan.Zero) : null;
+
+    /// <summary>One request/response exchange, under <see cref="RoundTripDeadline"/> when one is set.</summary>
+    private async Task<byte[]> ExchangeAsync(byte[] request, CancellationToken cancellationToken)
+    {
+        if (TimedOut)
+            throw new SpProDeadlineException("an earlier round trip on this connection missed its deadline; reconnect");
+        Interlocked.Exchange(ref _inFlightSinceTicks, DateTimeOffset.UtcNow.UtcTicks);
+        try
+        {
+            var response = RoundTripDeadline > TimeSpan.Zero
+                ? await ExchangeWithinDeadlineAsync(request, RoundTripDeadline, cancellationToken).ConfigureAwait(false)
+                : await Channel.ExchangeAsync(request, cancellationToken).ConfigureAwait(false);
+            Interlocked.Exchange(ref _lastRoundTripTicks, DateTimeOffset.UtcNow.UtcTicks);
+            return response;
+        }
+        finally
+        {
+            Interlocked.Exchange(ref _inFlightSinceTicks, 0);
+        }
+    }
+
+    private async Task<byte[]> ExchangeWithinDeadlineAsync(byte[] request, TimeSpan limit, CancellationToken cancellationToken)
+    {
+        using var deadline = CancellationTokenSource.CreateLinkedTokenSource(cancellationToken);
+        deadline.CancelAfter(limit);
+        var expired = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        using (deadline.Token.Register(() => expired.TrySetResult()))
+        {
+            var exchange = Channel.ExchangeAsync(request, deadline.Token);
+            if (await Task.WhenAny(exchange, expired.Task).ConfigureAwait(false) == exchange)
+            {
+                try { return await exchange.ConfigureAwait(false); }
+                catch (OperationCanceledException) when (!cancellationToken.IsCancellationRequested) { }
+            }
+            else
+            {
+                // The transport ignored the cancellation. Leave the exchange behind (the owner
+                // disposes the transport, which ends it) and make sure its fault is observed.
+                _ = exchange.ContinueWith(static t => _ = t.Exception, CancellationToken.None,
+                                          TaskContinuationOptions.OnlyOnFaulted | TaskContinuationOptions.ExecuteSynchronously,
+                                          TaskScheduler.Default);
+            }
+        }
+        cancellationToken.ThrowIfCancellationRequested();
+        Volatile.Write(ref _timedOut, true);
+        throw new SpProDeadlineException(
+            $"no complete answer from the SP PRO within {limit.TotalSeconds:0.#} s (round-trip deadline)");
     }
 
     /// <summary>
@@ -100,7 +171,7 @@ public sealed class SpProClient(ISpProTransport transport, bool allowWrites = fa
     public async Task<ushort[]> ReadWordsAsync(uint address, int wordCount, CancellationToken cancellationToken = default)
     {
         if (BeforeRead is { } beforeRead) await beforeRead().ConfigureAwait(false);
-        var response = await Channel.ExchangeAsync(SpProFrame.BuildRead(address, wordCount), cancellationToken).ConfigureAwait(false);
+        var response = await ExchangeAsync(SpProFrame.BuildRead(address, wordCount), cancellationToken).ConfigureAwait(false);
         return SpProFrame.DataWords(response);
     }
 
@@ -112,7 +183,7 @@ public sealed class SpProClient(ISpProTransport transport, bool allowWrites = fa
                 + "Construct SpProClient with allowWrites: true to permit writes to the inverter.");
 
         var request = SpProFrame.BuildWrite(address, words.Span);
-        var response = await Channel.ExchangeAsync(request, cancellationToken).ConfigureAwait(false);
+        var response = await ExchangeAsync(request, cancellationToken).ConfigureAwait(false);
         if (!response.AsSpan().SequenceEqual(request))
             throw new SpProProtocolException($"SP PRO did not echo the write to 0x{address:X}");
     }
@@ -170,9 +241,10 @@ public sealed class SpProClient(ISpProTransport transport, bool allowWrites = fa
             {
                 words = await ReadWordsAsync(block.Address, block.WordCount, cancellationToken).ConfigureAwait(false);
             }
-            catch (SpProException)
+            catch (SpProException ex) when (ex is not SpProDeadlineException)
             {
-                // A block the unit does not implement must not take the whole sweep down.
+                // A block the unit does not implement must not take the whole sweep down. A missed
+                // deadline is different: the link is gone, and the sweep must fail with it.
                 continue;
             }
             readings.Add(SpProDisplayDecoder.Decode(block, words, scale));

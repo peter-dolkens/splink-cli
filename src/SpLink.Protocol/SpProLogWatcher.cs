@@ -71,7 +71,7 @@ public sealed class SpProLogWatcher(SpProClient client)
             {
                 info = await Client.Logs.ReadInfoAsync(type, cancellationToken).ConfigureAwait(false);
             }
-            catch (SpProException ex)
+            catch (SpProException ex) when (ex is not SpProDeadlineException)
             {
                 Log?.Invoke($"{type}: header read failed: {ex.Message}");
                 continue;

@@ -4,6 +4,10 @@
     <ProjectReference Include="..\SpLink.Protocol\SpLink.Protocol.csproj" />
   </ItemGroup>
 
+  <ItemGroup>
+    <InternalsVisibleTo Include="SpLink.Protocol.Tests" />
+  </ItemGroup>
+
   <PropertyGroup>
     <OutputType>Exe</OutputType>
     <AssemblyName>splink</AssemblyName>

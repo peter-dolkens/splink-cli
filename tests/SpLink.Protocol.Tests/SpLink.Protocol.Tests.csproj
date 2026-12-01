@@ -20,6 +20,8 @@
 
   <ItemGroup>
     <ProjectReference Include="..\..\src\SpLink.Protocol\SpLink.Protocol.csproj" />
+    <!-- For the /health endpoint test: JsonServer is internal to the CLI. -->
+    <ProjectReference Include="..\..\src\SpLink.Cli\SpLink.Cli.csproj" />
   </ItemGroup>
 
 </Project>

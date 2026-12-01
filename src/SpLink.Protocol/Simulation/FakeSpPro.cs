@@ -54,6 +54,25 @@ public sealed class FakeSpPro : ISpProTransport
     /// <summary>Latency added to every response, as a slow link would, so lock ordering is observable in tests.</summary>
     public TimeSpan ResponseDelay { get; set; }
 
+    /// <summary>
+    /// Simulates a link that has gone quiet: requests are accepted and never answered. Reads wait
+    /// for a response that never comes, but still honour cancellation, as a NetworkStream does.
+    /// </summary>
+    public bool Silent { get; set; }
+
+    /// <summary>
+    /// Simulates a truly stuck transport: the next read never returns, ignoring both cancellation and
+    /// disposal, until <see cref="Unstick"/>. The worst case the session's supervisor must survive.
+    /// </summary>
+    public bool Stuck { get; set; }
+    private readonly TaskCompletionSource _unstuck = new(TaskCreationOptions.RunContinuationsAsynchronously);
+
+    /// <summary>Lets reads blocked by <see cref="Stuck"/> carry on (they then fail if the fake was disposed).</summary>
+    public void Unstick() => _unstuck.TrySetResult();
+
+    /// <summary>Corrupts the response to every read whose address matches, so the host sees a bad frame.</summary>
+    public Func<uint, bool>? CorruptReadsOf { get; set; }
+
     /// <summary>When true the simulated clock advances with real time; when false it stays where it was set.</summary>
     public bool TicksInRealTime { get; }
 
@@ -76,7 +95,13 @@ public sealed class FakeSpPro : ISpProTransport
         // A real unit stays silent on a corrupt frame; the host's retry logic deals with it.
         if (!SpProFrame.TryValidateRequest(request, out _)) return ValueTask.CompletedTask;
 
+        if (Silent) return ValueTask.CompletedTask;
         var response = Handle(request);
+        if (SpProFrame.Op(request) != FrameOp.Write && CorruptReadsOf?.Invoke(SpProFrame.Address(request)) == true)
+        {
+            response = [.. response];
+            response[^1] ^= 0xFF;
+        }
         byte[] framed = NoisePrefix.Length == 0 ? response : [.. NoisePrefix, .. response];
         if (ResponseDelay <= TimeSpan.Zero)
         {
@@ -95,6 +120,11 @@ public sealed class FakeSpPro : ISpProTransport
     public async ValueTask<int> ReadAsync(Memory<byte> buffer, CancellationToken cancellationToken = default)
     {
         ObjectDisposedException.ThrowIf(Disposed, this);
+        if (Stuck)
+        {
+            await _unstuck.Task.ConfigureAwait(false);
+            ObjectDisposedException.ThrowIf(Disposed, this);
+        }
         if (_pendingOffset >= _pending.Length)
         {
             _pending = await _toHost.Reader.ReadAsync(cancellationToken).ConfigureAwait(false);

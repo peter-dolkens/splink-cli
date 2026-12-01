@@ -42,7 +42,7 @@ internal sealed class JsonServer(SpProSession sppro, int port, FroniusService? f
         Console.WriteLine("  /fast        shedding-relevant readings only, from one 46-word read");
         Console.WriteLine("               add ?blocks=true and/or ?logs=true for the full sweep");
         if (fronius is not null) Console.WriteLine("  /fronius     Fronius inverters only");
-        Console.WriteLine("  /health      liveness");
+        Console.WriteLine("  /health      liveness, from memory (503 only when splink itself is wedged)");
         Console.WriteLine("  /metrics     Prometheus text format");
         Console.WriteLine("  /raw         Raw register block: ?address=<decimal|0xHEX>&words=<1..256>");
 
@@ -211,13 +211,41 @@ internal sealed class JsonServer(SpProSession sppro, int port, FroniusService? f
                 }
                 case "/health":
                 {
-                    var sp = await sppro.ReadAsync(cancellationToken).ConfigureAwait(false);
-                    status = sp.Healthy ? 200 : 503;
+                    // Answered from memory, never from the link: a hung read must not hang the health
+                    // check (the Supervisor watchdog gives it 10 s). 503 only when splink itself is
+                    // wedged, so a restart could help; an unreachable SP PRO is 200 "degraded".
+                    var h = sppro.GetHealth();
+                    status = h.Wedged ? 503 : 200;
                     body = JsonSerializer.Serialize(new
                     {
-                        status = sp.Healthy ? "ok" : "degraded",
-                        sp_pro = sp.Error ?? "ok",
-                        sp_pro_connected = sppro.Connected,
+                        status = h.Status,
+                        reason = h.Reason,
+                        sp_pro = h.Status == "ok" ? "ok" : h.LastError ?? h.Reason,
+                        sp_pro_connected = h.Connected,
+                        started_at = h.StartedAt,
+                        last_success_at = h.LastSuccessAt,
+                        last_fast_success_at = h.LastFastSuccessAt,
+                        last_full_success_at = h.LastFullSuccessAt,
+                        last_attempt_at = h.LastAttemptAt,
+                        last_failure_at = h.LastFailureAt,
+                        last_error = h.LastError,
+                        last_failure_was_connection_error = h.LastFailureWasConnectionError,
+                        consecutive_failures = h.ConsecutiveFailures,
+                        last_request_at = h.LastRequestAt,
+                        requests_arriving = h.RequestsArriving,
+                        fast_unanswered_seconds = h.FastUnansweredSeconds,
+                        full_unanswered_seconds = h.FullUnansweredSeconds,
+                        lock_holder = h.LockHolder,
+                        lock_held_seconds = h.LockHeldSeconds,
+                        lock_stalled_seconds = h.LockStalledSeconds,
+                        link_resets = h.LinkResets,
+                        deadline_timeouts = h.DeadlineTimeouts,
+                        limits = new
+                        {
+                            round_trip_timeout_seconds = h.RoundTripTimeoutSeconds,
+                            lock_limit_seconds = h.LockLimitSeconds,
+                            stall_limit_seconds = h.StallLimitSeconds,
+                        },
                     }, Json);
                     break;
                 }

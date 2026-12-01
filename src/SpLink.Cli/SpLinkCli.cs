@@ -31,6 +31,7 @@ internal static class SpLinkCli
                                      [--clock-interval <s>] [--sweep-interval <s>]
                                      [--log-interval <s>] [--fast-cache <s>]
                                      [--fronius-cache <s>] [--fronius-idle-interval <s>]
+                                     [--round-trip-timeout <s>] [--lock-limit <s>] [--stall-limit <s>]
                                                   Serve a read-only JSON API + /metrics. Everything is read
                                                   ON DEMAND: no inverter traffic until a request arrives.
                                                   Also proxies any configured Fronius inverters' Solar API.
@@ -333,7 +334,7 @@ internal static class SpLinkCli
 
         // Nothing is read until a request arrives; the session connects lazily and releases the
         // port again once idle, so an unused bridge puts no traffic on the inverter.
-        var session = new SpProSession(() => OpenTransportAsync(options, trace, ct), PasswordFor(options))
+        var session = new SpProSession(open => OpenTransportAsync(options, trace, open), PasswordFor(options))
         {
             Log = line => Console.WriteLine($"[{DateTime.Now:HH:mm:ss}] {line}"),
         };
@@ -349,6 +350,7 @@ internal static class SpLinkCli
             "http-port", "config", "fronius", "allow-raw", "idle-timeout", "cache",
             "live-interval", "today-interval", "clock-interval", "sweep-interval",
             "log-interval", "fast-cache", "fronius-cache", "fronius-idle-interval",
+            "round-trip-timeout", "lock-limit", "stall-limit",
             // general
             "verbose", "help", "h",
         ];
@@ -372,6 +374,9 @@ internal static class SpLinkCli
         Seconds("sweep-interval", v => session.BlockSweepInterval = v);
         Seconds("log-interval", v => session.LogCheckInterval = v);
         Seconds("fast-cache", v => session.FastCacheFor = v);
+        Seconds("round-trip-timeout", v => session.RoundTripDeadline = v);
+        Seconds("lock-limit", v => session.LockLimit = v);
+        Seconds("stall-limit", v => session.StallLimit = v);
 
         IReadOnlyList<FroniusInverterConfig> inverters = [];
         if (options.Get("fronius") is string inline) inverters = BridgeConfig.ParseInline(inline);
@@ -396,21 +401,28 @@ internal static class SpLinkCli
                                       : "no night back-off"));
             Console.WriteLine($"On-demand: no inverter traffic until a request arrives. "
                               + $"SP PRO link released after {session.IdleTimeout.TotalSeconds:0}s idle.");
+            Console.WriteLine($"Stuck-link guard: {Describe(session.RoundTripDeadline)} round-trip deadline, "
+                              + $"lock broken after {Describe(session.LockLimit)} without progress, "
+                              + $"/health wedged after {Describe(session.StallLimit)} of unanswered requests.");
             Console.WriteLine("Read-only — no writes are possible from this process. Press Ctrl-C to stop.");
 
             // Either task failing must stop the other, so a port clash surfaces immediately.
             using var linked = CancellationTokenSource.CreateLinkedTokenSource(ct);
             var serving = server.RunAsync(linked.Token);
             var reaping = session.RunIdleReaperAsync(linked.Token);
-            var finished = await Task.WhenAny(serving, reaping);
+            var supervising = session.RunSupervisorAsync(linked.Token);
+            var finished = await Task.WhenAny(serving, reaping, supervising);
             await linked.CancelAsync();
             try { await finished; }
             catch (OperationCanceledException) { }
-            try { await Task.WhenAll(serving, reaping); }
+            try { await Task.WhenAll(serving, reaping, supervising); }
             catch (OperationCanceledException) { }
         }
         return 0;
     }
+
+    private static string Describe(TimeSpan limit) =>
+        limit > TimeSpan.Zero ? $"{limit.TotalSeconds:0.#}s" : "no";
 
     private static string PasswordFor(Options options)
         => options.Get("password") ?? Env("SPLINK_PASSWORD") ?? SpProLogin.DefaultPassword;

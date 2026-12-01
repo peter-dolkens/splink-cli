@@ -124,18 +124,20 @@ def bridge_alive():
 def bridge_problem():
     """None if full readings work, otherwise what the bridge says is wrong with them.
 
-    /health runs the same full read the publisher depends on, so it catches faults that leave
+    /sppro runs the same full read the publisher depends on, so it catches faults that leave
     /fast working. It is served from the bridge's short cache and interval-gated reads, so
-    asking once a minute adds next to nothing on the inverter link.
+    asking once a minute adds next to nothing on the inverter link. (/health no longer reads
+    the inverter since splink 0.3.1: it answers from memory.)
     """
     try:
-        req = urllib.request.Request(BRIDGE.rstrip("/") + "/health",
+        req = urllib.request.Request(BRIDGE.rstrip("/") + "/sppro",
                                      headers={"User-Agent": "splink-watchdog"})
         with urllib.request.urlopen(req, timeout=30):
             return None
     except urllib.error.HTTPError as e:
         try:
-            return json.loads(e.read()).get("sp_pro") or f"HTTP {e.code}"
+            body = json.loads(e.read())
+            return body.get("error") or body.get("sp_pro") or f"HTTP {e.code}"
         except Exception:
             return f"HTTP {e.code}"
     except Exception as e:
